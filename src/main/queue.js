@@ -7,12 +7,12 @@ const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
 const tools = require('./tools');
-const { lineReader, killTree, humanError, probeDirect, BROWSER_UA } = require('./fetcher');
+const { lineReader, killTree, humanError, probeDirect, BROWSER_UA, NO_REAL_MEDIA, genericTag } = require('./fetcher');
 const store = require('./store');
 
 const NAME_TPL = {
   title: '%(title).150B [%(id)s].%(ext)s',
-  date_title: '%(upload_date>%Y-%m-%d|)s %(title).140B.%(ext)s',
+  date_title: '%(upload_date>%Y-%m-%d|)s %(title).140B%(ud_tag& [{}]|)s.%(ext)s', // ud_tag มีเฉพาะลิงก์ไฟล์ตรง
   date_id: '%(upload_date)s_%(id)s.%(ext)s',
   id: '%(id)s.%(ext)s'
 };
@@ -27,6 +27,12 @@ function formatArgs(preset, hasFF) {
   if (h) return ['-f', `bv*[height<=${h}]+ba/b[height<=${h}]/b`, '-S', `res:${h},fps,${H264}`, '--merge-output-format', 'mp4'];
   return ['-f', 'bv*+ba/b', '-S', `res,fps,${H264}`, '--merge-output-format', 'mp4'];
 }
+
+// สิ่งที่ไม่ให้ yt-dlp โหลด (หลายตัวกรอง = ผ่านข้อใดข้อหนึ่งก็พอ · "?" = ไม่มีค่าให้ผ่าน):
+// - สื่อที่ฝังเป็น data: ในหน้าเว็บ ไม่ใช่คลิปจริง
+// - ลิงก์ไฟล์ตรงที่ไม่ใช่วิดีโอ/เสียง (pdf, zip, รูป): yt-dlp จะพังตอนใส่ข้อมูลคลิป → ส่งไปโหลดแบบไฟล์ธรรมดา
+const MEDIA_EXT = 'mp4|mkv|webm|mov|qt|m4v|f4v|m4a|m4b|mp3|mpga|mp2|mka|weba|flac|wav|ogg|oga|ogv|opus|aac|ac3|aiff|wma|ts|m2ts|mts|m3u8|mpd|avi|wmv|asf|flv|mpeg|mpg|3gp';
+const MATCH_FILTERS = ['url!^=?data: & !direct', `url!^=?data: & ext~=?^(?:${MEDIA_EXT})$`];
 
 const PP_RE = /^\[(Merger|ExtractAudio|EmbedThumbnail|Metadata|FFmpeg\w*|VideoConvertor|VideoRemuxer|ThumbnailsConvertor|EmbedSubtitle|SponsorBlock|ModifyChapters|FixupM3u8|Fixup\w*)\]/;
 
@@ -141,12 +147,13 @@ class DownloadQueue extends EventEmitter {
       else {
         try { await this.cookieSafe(job, () => this.runYtdlp(job)); }
         catch (e) {
-          if (!job.canceled && /Unsupported URL|No video formats|There'?s no video|no video in this|No media found/i.test(e.raw || e.message)) {
+          if (!job.canceled && (e.notMedia || /Unsupported URL|No video formats|There'?s no video|no video in this|No media found/i.test(e.raw || e.message))) {
             const d = await probeDirect(job.item.url);
             if (d) {
               Object.assign(job.item, { url: d.finalUrl, title: d.name, size: d.size, kind: 'file' });
               await this.runDirect(job);
-            } else await this.runGallery(job);
+            } else if (e.notMedia) throw e;
+            else await this.runGallery(job);
           } else throw e;
         }
       }
@@ -211,8 +218,13 @@ class DownloadQueue extends EventEmitter {
         '--progress-template', 'download:UDP%(progress)j',
         '--print-to-file', 'after_move:%(filepath)s', printFile,
         '-N', String(o.fragments || 4), '--retries', '10', '--fragment-retries', '10',
-        '--windows-filenames', '--trim-filenames', '200'
+        '--windows-filenames', '--trim-filenames', '200',
+        ...MATCH_FILTERS.flatMap(f => ['--match-filters', f])
       ];
+      // ลิงก์ไฟล์ตรง (Generic): เติมรหัสจาก URL ใน id ให้ไฟล์ชื่อซ้ำจากคนละลิงก์ไม่ถูกข้ามและไม่ชนกัน (เว็บอื่นไม่กระทบ)
+      const tag = genericTag(job.item.url);
+      args.push('--parse-metadata', `%(extractor_key)s ${tag}-%(id)s:^Generic (?P<id>.+)$`);
+      args.push('--parse-metadata', `%(extractor_key)s ${tag}:^Generic (?P<ud_tag>.+)$`);
       if (job.item.kind === 'media') args.push('--no-playlist');
       if (!o.force) args.push('--download-archive', store.archive.path());
       else args.push('--force-overwrites');
@@ -228,7 +240,7 @@ class DownloadQueue extends EventEmitter {
 
       const proc = spawn(exe, args, { windowsHide: true, env: tools.childEnv() });
       job.proc = proc;
-      let errors = [], skipped = false, lastName = '';
+      let errors = [], skipped = false, notMedia = false, lastName = '';
 
       const onLine = line => {
         if (line.startsWith('UDP')) {
@@ -249,6 +261,7 @@ class DownloadQueue extends EventEmitter {
         }
         this.pushLog(job, line);
         if (/has already been recorded in the archive/.test(line)) skipped = true;
+        else if (line.includes(`does not pass filter (${MATCH_FILTERS[0]})`)) notMedia = true;
         else if (/^\[download\] Downloading item (\d+) of (\d+)/.test(line)) {
           job.phase = `รายการที่ ${RegExp.$1} / ${RegExp.$2}`; this.emitUpdate(job);
         } else if (/^\[download\] Destination: (.+)$/.test(line)) {
@@ -273,6 +286,7 @@ class DownloadQueue extends EventEmitter {
           try { job.size = (await fsp.stat(job.file)).size; } catch {}
         }
         if (job.canceled) return reject(new Error('canceled'));
+        if (notMedia && !printed.length && !skipped && !errors.length) return reject(Object.assign(new Error(NO_REAL_MEDIA), { notMedia: true }));
         if (code === 0 || (printed.length && !errors.length)) {
           if (!printed.length && skipped) { job.status = 'skipped'; job.phase = 'มีอยู่แล้ว (ข้าม)'; }
           return resolve();

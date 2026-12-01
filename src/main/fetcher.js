@@ -10,7 +10,15 @@ const FIELDS = [
   'timestamp', 'view_count', 'width', 'height', 'playlist_uploader', 'playlist_channel'
 ].join(',');
 
+// เจอแต่สื่อที่ฝังเป็น data: ในหน้าเว็บ (เช่น เสียงเงียบไว้ปลดล็อกตัวเล่น) ไม่ใช่คลิปจริง
+const NO_REAL_MEDIA = 'ไม่พบวิดีโอในหน้านี้ — อาจเป็นเนื้อหาเฉพาะสมาชิก/ต้องล็อกอิน หรือเว็บนี้ยังไม่รองรับ';
+const isFakeMedia = e => /^data:/i.test(e.url || '');
+
 const hash = s => crypto.createHash('sha1').update(String(s)).digest('hex').slice(0, 16);
+
+// yt-dlp ตั้ง id ของลิงก์ไฟล์ตรง (Generic) จากชื่อไฟล์อย่างเดียว: 1.mp4 จากคนละเว็บจะถูกมองเป็นคลิปเดียวกัน
+// → เติมรหัสจาก URL ไว้หน้า id (queue.js ใช้รหัสเดียวกันตอนโหลด ต้องตรงกันถึงจะขึ้นป้าย "โหลดแล้ว")
+const genericTag = url => hash(url).slice(0, 8);
 
 function pickThumb(e) {
   const list = Array.isArray(e.thumbnails) ? e.thumbnails.filter(t => t && t.url) : [];
@@ -29,7 +37,8 @@ function normalize(e, index) {
   const url = e.webpage_url || e.url || e.original_url;
   if (!url || !/^https?:/i.test(url)) return null;
   const ie = e.extractor_key || e.ie_key || '';
-  const id = e.id != null ? String(e.id) : hash(url);
+  let id = e.id != null ? String(e.id) : hash(url);
+  if (ie === 'Generic') id = `${genericTag(url)}-${id}`;
   const isList = e._type === 'playlist' || (LIST_IE.test(e.ie_key || '') && !e.duration);
   return {
     id,
@@ -108,7 +117,7 @@ function startFetch(params, cb) {
 
 function startFetchOnce({ url, start = 1, limit = 60, opts = {} }, cb) {
   const exe = tools.ytdlpPath();
-  let proc = null, stopped = false, count = 0, errors = [], buf = [], flushTimer = null, genericHold = null;
+  let proc = null, stopped = false, count = 0, errors = [], buf = [], flushTimer = null, genericHold = null, fake = 0;
   const flush = () => { flushTimer = null; if (buf.length) { cb.items(buf); buf = []; } };
   const push = it => { buf.push(it); if (!flushTimer) flushTimer = setTimeout(flush, 120); };
 
@@ -133,6 +142,7 @@ function startFetchOnce({ url, start = 1, limit = 60, opts = {} }, cb) {
       const err = errors.join('\n');
       return cb.done({ count: 0, hasMore: false, error: humanError(err), cookieFailed: true });
     }
+    if (count === 0 && fake) return cb.done({ count: 0, hasMore: false, error: NO_REAL_MEDIA });
     if (count === 0) {
       // yt-dlp ไม่รู้จัก → ลองดูว่าเป็นไฟล์ตรงไหม → ถ้าไม่ใช่ ส่งต่อให้โหมดรูปภาพ/แกลเลอรี
       const d = await probeDirect(url);
@@ -170,7 +180,9 @@ function startFetchOnce({ url, start = 1, limit = 60, opts = {} }, cb) {
   lineReader(proc.stdout, line => {
     if (line[0] !== '{') return;
     try {
-      const it = normalize(JSON.parse(line), start + count);
+      const raw = JSON.parse(line);
+      if (isFakeMedia(raw)) { fake++; return; }
+      const it = normalize(raw, start + count);
       if (!it) return;
       count++;
       if (it.ie === 'Generic' && start === 1 && count === 1 && !/[?&]list=|playlist/i.test(url)) genericHold = it;
@@ -243,4 +255,4 @@ function humanError(msg = '') {
   return m.length > 220 ? m.slice(0, 220) + '…' : m;
 }
 
-module.exports = { startFetch, probeDirect, humanError, lineReader, killTree, hostOf, BROWSER_UA };
+module.exports = { startFetch, probeDirect, humanError, lineReader, killTree, hostOf, BROWSER_UA, NO_REAL_MEDIA, genericTag };

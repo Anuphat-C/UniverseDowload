@@ -94,7 +94,8 @@ const archive = {
   path: () => path.join(dataDir(), 'downloaded.txt'),
   keys() {
     try {
-      return fs.readFileSync(this.path(), 'utf8').split(/\r?\n/).map(s => s.trim().toLowerCase()).filter(Boolean);
+      // ตัวพิมพ์เล็ก/ใหญ่ของรหัสคลิปมีความหมาย (เช่น YouTube) ห้ามแปลง: แปลงได้เฉพาะชื่อเว็บที่อยู่คำแรก
+      return fs.readFileSync(this.path(), 'utf8').split(/\r?\n/).map(s => s.trim().replace(/^\S+/, w => w.toLowerCase())).filter(Boolean);
     } catch { return []; }
   }
 };
